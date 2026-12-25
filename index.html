@@ -37,6 +37,9 @@
 
     const STORAGE_TX_KEY = "bv_fresh_txs_v4";
     const STORAGE_PWD_KEY = "bv_fresh_pwd_v4";
+    const STORAGE_GIST_TOKEN_KEY = "bv_gist_token_v1";
+    const STORAGE_GIST_ID_KEY = "bv_gist_id_v1";
+    const GIST_FILE = "bullionvault-sync.json";
     const CLOUD_SYNC_RELAY = "https://ntfy.sh";
 
     async function computeFileHash(file) {
@@ -250,6 +253,7 @@
       });
 
       const [syncPassword, setSyncPassword] = useState(() => localStorage.getItem(STORAGE_PWD_KEY) || "");
+      const [gistToken, setGistToken] = useState(() => localStorage.getItem(STORAGE_GIST_TOKEN_KEY) || "");
       const [showPasswordModal, setShowPasswordModal] = useState(false);
       const [syncStatus, setSyncStatus] = useState("idle");
       const [syncMsg, setSyncMsg] = useState("");
@@ -289,6 +293,11 @@
       useEffect(() => {
         localStorage.setItem(STORAGE_PWD_KEY, syncPassword);
       }, [syncPassword]);
+
+      useEffect(() => {
+        localStorage.setItem(STORAGE_GIST_TOKEN_KEY, gistToken);
+        localStorage.removeItem(STORAGE_GIST_ID_KEY);
+      }, [gistToken]);
 
       async function getPasswordHash(password, normalizeCase = false) {
         const cleanPwd = normalizeCase ? password.trim().toLowerCase() : password.trim();
@@ -363,7 +372,89 @@
         throw lastErr;
       }
 
+      async function gistApi(path, options = {}) {
+        const res = await relayFetch(`https://api.github.com${path}`, {
+          ...options,
+          cache: "no-store",
+          headers: {
+            "Accept": "application/vnd.github+json",
+            "Authorization": `Bearer ${gistToken.trim()}`,
+            ...(options.body ? { "Content-Type": "application/json" } : {})
+          }
+        });
+        if (res.status === 401) throw new Error("GitHub rejected this token (invalid or expired). Create a new token with the \"gist\" permission.");
+        if (res.status === 403) throw new Error("GitHub refused the request (403). The token needs the \"gist\" permission, or GitHub's rate limit was hit.");
+        return res;
+      }
+
+      async function findSyncGistId() {
+        const cached = localStorage.getItem(STORAGE_GIST_ID_KEY);
+        if (cached) {
+          const r = await gistApi(`/gists/${cached}`);
+          if (r.ok) return cached;
+          localStorage.removeItem(STORAGE_GIST_ID_KEY);
+        }
+        for (let page = 1; page <= 5; page++) {
+          const r = await gistApi(`/gists?per_page=100&page=${page}`);
+          if (!r.ok) throw new Error(`GitHub error while looking for your sync gist (HTTP ${r.status}).`);
+          const list = await r.json();
+          const hit = list.find(g => g.files && g.files[GIST_FILE]);
+          if (hit) { localStorage.setItem(STORAGE_GIST_ID_KEY, hit.id); return hit.id; }
+          if (list.length < 100) break;
+        }
+        return null;
+      }
+
+      async function syncViaGist(txs, mode, showAlert) {
+        setSyncStatus("syncing");
+        setSyncMsg(mode === "push" ? "Uploading portfolio to your private GitHub Gist..." : "Downloading portfolio from your GitHub Gist...");
+        try {
+          const id = await findSyncGistId();
+          if (mode === "push") {
+            const repairedTxs = repairSavedTimestamps(txs);
+            const content = JSON.stringify({ app: "BullionVault", u: new Date().toISOString(), transactions: repairedTxs });
+            const files = { [GIST_FILE]: { content } };
+            const r = id
+              ? await gistApi(`/gists/${id}`, { method: "PATCH", body: JSON.stringify({ files }) })
+              : await gistApi("/gists", { method: "POST", body: JSON.stringify({ description: "BullionVault Sync (private)", public: false, files }) });
+            if (!r.ok) throw new Error(`GitHub rejected the upload (HTTP ${r.status}).`);
+            const saved = await r.json();
+            if (saved && saved.id) localStorage.setItem(STORAGE_GIST_ID_KEY, saved.id);
+            setSyncStatus("success");
+            setSyncMsg(`✓ Pushed ${repairedTxs.length} transactions to your private Gist. Now tap "Pull from Cloud" on your other device.`);
+          } else {
+            if (!id) throw new Error("No BullionVault sync Gist found for this token yet. Tap \"Save & Push Sync\" on the device that has your data first.");
+            const r = await gistApi(`/gists/${id}`);
+            if (!r.ok) throw new Error(`GitHub error while downloading (HTTP ${r.status}).`);
+            const data = await r.json();
+            const file = data.files && data.files[GIST_FILE];
+            if (!file) throw new Error("The sync Gist exists but has no BullionVault data.");
+            let text = file.content;
+            if (file.truncated && file.raw_url) {
+              const raw = await relayFetch(file.raw_url, { cache: "no-store" });
+              text = await raw.text();
+            }
+            const parsed = JSON.parse(text);
+            if (!parsed || !Array.isArray(parsed.transactions)) throw new Error("Sync Gist data is not in the expected format.");
+            if (parsed.transactions.length < txs.length &&
+                !window.confirm(`The cloud copy has ${parsed.transactions.length} transactions but this device has ${txs.length}. Replace this device's data with the cloud copy?`)) {
+              setSyncStatus("idle");
+              setSyncMsg("");
+              return;
+            }
+            const repaired = repairSavedTimestamps(parsed.transactions);
+            setTransactions(repaired);
+            setSyncStatus("success");
+            setSyncMsg(`✓ Pulled ${repaired.length} transactions from your GitHub Gist!`);
+          }
+        } catch (err) {
+          setSyncStatus("error");
+          setSyncMsg(err.message);
+        }
+      }
+
       const syncWithPasswordCloud = async (txs, mode = "push", showAlert = true) => {
+        if (gistToken && gistToken.trim().length >= 10) return syncViaGist(txs, mode, showAlert);
         if (!syncPassword || syncPassword.trim().length < 4) {
           if (showAlert) {
             setSyncStatus("error");
@@ -685,7 +776,7 @@
         }
         setScanQueue(prev => prev.map(i => i.id === queueItem.id ? { ...i, status: "saved" } : i));
 
-        if (syncPassword && syncPassword.trim().length >= 4) {
+        if ((gistToken && gistToken.trim().length >= 10) || (syncPassword && syncPassword.trim().length >= 4)) {
           syncWithPasswordCloud(updatedTxs, "push", false);
         }
       };
@@ -793,10 +884,10 @@
                 <button
                   onClick={() => setShowPasswordModal(true)}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
-                    syncPassword ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30" : "bg-slate-800 text-slate-300 border-slate-700"
+                    (syncPassword || gistToken) ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30" : "bg-slate-800 text-slate-300 border-slate-700"
                   }`}
                 >
-                  🔐 {syncPassword ? "Password Synced" : "Set Sync Password"}
+                  🔐 {gistToken ? "GitHub Synced" : syncPassword ? "Password Synced" : "Set Sync Password"}
                 </button>
 
                 <div className="bg-slate-800 p-1 rounded-xl flex text-xs font-semibold">
@@ -853,6 +944,19 @@
                     onChange={e => setSyncPassword(e.target.value)}
                     className="w-full mt-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono"
                   />
+                </div>
+                <div className="border border-emerald-500/30 bg-emerald-500/5 rounded-xl p-3 space-y-2">
+                  <label className="text-xs font-semibold text-emerald-300">GitHub Gist Token (recommended — no expiry, no size limit)</label>
+                  <input
+                    type="password"
+                    placeholder="ghp_... or github_pat_..."
+                    value={gistToken}
+                    onChange={e => setGistToken(e.target.value.trim())}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                  />
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    <a href="https://github.com/settings/tokens/new?scopes=gist&description=BullionVault%20Sync" target="_blank" rel="noopener noreferrer" className="text-emerald-300 underline">Create a token</a> with <b>only the "gist" permission</b>, paste it here on every device (same GitHub account). Your data is stored in a private Gist; when a token is set, the password above is not used.
+                  </p>
                 </div>
                 {syncStatus === "syncing" && <p className="text-xs text-indigo-400 animate-pulse font-semibold">{syncMsg}</p>}
                 {syncStatus === "success" && <p className="text-xs text-emerald-400 font-semibold">{syncMsg}</p>}
