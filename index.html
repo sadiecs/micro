@@ -335,6 +335,34 @@
         });
       }
 
+      async function relayFetch(url, options = {}, tries = 3, timeoutMs = 15000) {
+        let lastErr = null;
+        for (let attempt = 1; attempt <= tries; attempt++) {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+          try {
+            const res = await fetch(url, { ...options, signal: ctrl.signal });
+            clearTimeout(timer);
+            if (res.status === 429 || res.status >= 500) {
+              lastErr = new Error(`Sync server busy (HTTP ${res.status}). Please try again in a minute.`);
+              lastErr.kind = "busy";
+            } else {
+              return res;
+            }
+          } catch (e) {
+            clearTimeout(timer);
+            lastErr = new Error(
+              e && e.name === "AbortError"
+                ? "Sync server timed out. Check your internet connection and try again."
+                : "Could not reach the sync server (ntfy.sh). Check your internet, and turn off any ad-blocker / Private DNS / VPN / browser shields for this page, then try again."
+            );
+            lastErr.kind = e && e.name === "AbortError" ? "timeout" : "network";
+          }
+          if (attempt < tries) await new Promise(r => setTimeout(r, 800 * attempt));
+        }
+        throw lastErr;
+      }
+
       const syncWithPasswordCloud = async (txs, mode = "push", showAlert = true) => {
         if (!syncPassword || syncPassword.trim().length < 4) {
           if (showAlert) {
@@ -354,28 +382,97 @@
 
           if (mode === "push") {
             const repairedTxs = repairSavedTimestamps(txs);
-            const compactPacket = JSON.stringify({
-              u: new Date().toISOString(),
-              p: packTransactions(repairedTxs)
-            });
+            const rows = packTransactions(repairedTxs);
+            const stamp = new Date().toISOString();
+            const sid = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+            const MAX_BYTES = 3000;
+            const byteLen = (str) => new TextEncoder().encode(str).length;
 
-            const res = await fetch(`${CLOUD_SYNC_RELAY}/${primaryTopic}`, {
-              method: "POST",
-              headers: { "Title": "BullionVault Sync" },
-              body: compactPacket
-            });
-
-            if (primaryTopic !== legacyTopic) {
-              fetch(`${CLOUD_SYNC_RELAY}/${legacyTopic}`, { method: "POST", body: compactPacket }).catch(() => {});
+            // Split rows into chunks that each stay safely under ntfy's 4096-byte message limit.
+            const chunks = [];
+            let current = [];
+            for (const row of rows) {
+              const trial = JSON.stringify([...current, row]);
+              if (current.length > 0 && byteLen(trial) > MAX_BYTES) {
+                chunks.push(current);
+                current = [row];
+              } else {
+                current.push(row);
+              }
             }
+            if (current.length > 0 || chunks.length === 0) chunks.push(current);
 
-            if (!res.ok) throw new Error(`Cloud Push Failed (HTTP ${res.status})`);
+            const packets = chunks.map((p, i) => JSON.stringify({ u: stamp, sid, n: chunks.length, i, p }));
+
+            const diag = [];
+            const postPacket = async (topic, body, label) => {
+              try {
+                const r = await relayFetch(`${CLOUD_SYNC_RELAY}/${topic}`, { method: "POST", body }, 2);
+                if (r.ok) { diag.push(`${label}:cors-ok`); return; }
+                let detail = "";
+                try { detail = (await r.text()).slice(0, 160); } catch (_) {}
+                throw new Error(`ntfy.sh rejected the upload (HTTP ${r.status}) ${detail}`);
+              } catch (e) {
+                if (e.kind !== "network" && e.kind !== "busy") throw e;
+                diag.push(`${label}:cors-failed`);
+                // The browser blocked reading the reply. The message may still have been delivered,
+                // so send it once more as a "no-cors" request and verify by reading it back afterwards.
+                try {
+                  await fetch(`${CLOUD_SYNC_RELAY}/${topic}`, { method: "POST", body, mode: "no-cors" });
+                  diag.push(`${label}:no-cors-sent`);
+                } catch (_) {
+                  diag.push(`${label}:no-cors-failed`);
+                  throw new Error("Could not send data to ntfy.sh at all (request blocked before leaving this browser).");
+                }
+              }
+            };
+
+            const verifyUpload = async (topic) => {
+              await new Promise(r => setTimeout(r, 1200));
+              const res = await relayFetch(`${CLOUD_SYNC_RELAY}/${topic}/json?poll=1&since=10m`, { cache: "no-store" }, 2);
+              if (!res.ok) return 0;
+              const txt = (await res.text()).trim();
+              const found = new Set();
+              for (const line of txt.split("\n").filter(Boolean)) {
+                try {
+                  const ev = JSON.parse(line);
+                  if (ev.event !== "message" || !ev.message) continue;
+                  const m = JSON.parse(ev.message);
+                  if (m.sid === sid) found.add(Number(m.i));
+                } catch (_) {}
+              }
+              return found.size;
+            };
+
+            const postAll = async (topic) => {
+              for (let i = 0; i < packets.length; i++) {
+                setSyncMsg(`Uploading portfolio to cloud... (${i + 1}/${packets.length})`);
+                await postPacket(topic, packets[i], `part${i + 1}`);
+              }
+              setSyncMsg("Verifying upload...");
+              const got = await verifyUpload(topic);
+              if (got < packets.length) {
+                throw new Error(
+                  `Upload NOT confirmed: ntfy.sh accepted reads but only ${got}/${packets.length} parts were stored. ` +
+                  `Publishing from this network/browser seems to be blocked or rate-limited by ntfy.sh. ` +
+                  `[diag: ${diag.join(", ")}]`
+                );
+              }
+            };
+
+            await postAll(primaryTopic);
+            if (primaryTopic !== legacyTopic) {
+              // Best-effort copy for older case-sensitive passwords; never affects the status shown.
+              packets.forEach(body => {
+                fetch(`${CLOUD_SYNC_RELAY}/${legacyTopic}`, { method: "POST", body, mode: "no-cors" }).catch(() => {});
+              });
+            }
 
             setSyncStatus("success");
             setSyncMsg(`✓ Pushed ${repairedTxs.length} transactions to Cloud! Now click "Pull from Cloud" on your other device.`);
           } else {
             const fetchFromTopic = async (topic) => {
-              const res = await fetch(`${CLOUD_SYNC_RELAY}/${topic}/json?poll=1&since=all`, {
+              const res = await relayFetch(`${CLOUD_SYNC_RELAY}/${topic}/json?poll=1&since=all`, {
                 method: "GET",
                 cache: "no-store"
               });
@@ -383,32 +480,60 @@
               const rawLines = (await res.text()).trim();
               if (!rawLines) return null;
 
-              const lines = rawLines.split("\n").filter(Boolean);
-              for (let i = lines.length - 1; i >= 0; i--) {
+              const events = [];
+              for (const line of rawLines.split("\n").filter(Boolean)) {
                 try {
-                  const event = JSON.parse(lines[i]);
-                  if (event.event !== "message") continue;
+                  const ev = JSON.parse(line);
+                  if (ev.event === "message") events.push(ev);
+                } catch (_) {}
+              }
 
-                  let parsedMsg = null;
-                  if (event.message && event.message.trim().startsWith("{")) {
-                    parsedMsg = JSON.parse(event.message);
-                  } else if (event.attachment && event.attachment.url) {
-                    const attRes = await fetch(event.attachment.url, { cache: "no-store" });
-                    if (attRes.ok) parsedMsg = await attRes.json();
+              // Group multi-part uploads by sync id; older single-message uploads form their own group.
+              const groups = new Map();
+              const parsedEvents = [];
+              for (const ev of events) {
+                try {
+                  let msg = null;
+                  if (ev.message && ev.message.trim().startsWith("{")) {
+                    msg = JSON.parse(ev.message);
+                  } else if (ev.attachment && ev.attachment.url) {
+                    const attRes = await relayFetch(ev.attachment.url, { cache: "no-store" });
+                    if (attRes.ok) msg = await attRes.json();
                   }
+                  if (msg) parsedEvents.push({ ev, msg });
+                } catch (_) {}
+              }
 
-                  if (parsedMsg) {
-                    if (Array.isArray(parsedMsg.p)) return unpackTransactions(parsedMsg.p);
-                    if (Array.isArray(parsedMsg.transactions)) return parsedMsg.transactions;
-                    if (parsedMsg.blobUrl) {
-                      const blobRes = await fetch(parsedMsg.blobUrl, { headers: { "Accept": "application/json" } });
+              for (const { ev, msg } of parsedEvents) {
+                const key = msg.sid || `single-${ev.id}`;
+                if (!groups.has(key)) groups.set(key, { time: 0, n: msg.sid ? Number(msg.n) || 1 : 1, parts: new Map(), legacy: [] });
+                const g = groups.get(key);
+                g.time = Math.max(g.time, ev.time || 0);
+                if (msg.sid && Array.isArray(msg.p)) g.parts.set(Number(msg.i) || 0, msg.p);
+                else g.legacy.push(msg);
+              }
+
+              const ordered = [...groups.values()].sort((a, b) => b.time - a.time);
+              for (const g of ordered) {
+                if (g.parts.size > 0) {
+                  if (g.parts.size < g.n) continue; // incomplete upload, try the previous one
+                  const rows = [];
+                  for (let i = 0; i < g.n; i++) rows.push(...(g.parts.get(i) || []));
+                  return unpackTransactions(rows);
+                }
+                for (const msg of g.legacy) {
+                  if (Array.isArray(msg.p)) return unpackTransactions(msg.p);
+                  if (Array.isArray(msg.transactions)) return msg.transactions;
+                  if (msg.blobUrl) {
+                    try {
+                      const blobRes = await relayFetch(msg.blobUrl, { headers: { "Accept": "application/json" } });
                       if (blobRes.ok) {
                         const blobJson = await blobRes.json();
                         if (blobJson && Array.isArray(blobJson.transactions)) return blobJson.transactions;
                       }
-                    }
+                    } catch (_) {}
                   }
-                } catch (_) {}
+                }
               }
               return null;
             };
@@ -419,7 +544,7 @@
             }
 
             if (!Array.isArray(pulledTxs)) {
-              throw new Error("No cloud data found for this password yet. Click 'Save & Push Sync' on your primary device first!");
+              throw new Error("No cloud data found for this password. Either nothing was pushed yet, the password differs, or the last push is older than 12 hours (the free relay deletes messages after 12h). Click 'Save & Push Sync' on the device that has your data, then pull right away.");
             }
 
             const repaired = repairSavedTimestamps(pulledTxs);
